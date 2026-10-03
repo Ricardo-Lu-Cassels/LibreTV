@@ -283,7 +283,7 @@ function HomeContent() {
         {/* 搜索结果 */}
         {urlQuery && (
           <section aria-label="搜索结果" className="mb-10">
-            <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center justify-between gap-3 mb-3">
               <h2 className="text-sm text-muted">
                 “<span className="text-content">{urlQuery}</span>” 的搜索结果
                 {isSearching ? (
@@ -298,6 +298,15 @@ function HomeContent() {
                   )
                 )}
               </h2>
+              <button
+                type="button"
+                className="btn-ghost btn-sm shrink-0"
+                onClick={() => router.push('/', { scroll: false })}
+                aria-label="返回首页"
+              >
+                <Icon name="home" className="w-4 h-4" />
+                首页
+              </button>
             </div>
 
             {failures.length > 0 && (
