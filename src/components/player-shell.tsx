@@ -2,8 +2,17 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
+import { useLiveQuery } from 'dexie-react-hooks';
 import Hls, { type HlsConfig } from 'hls.js';
 
+import { db } from '@/lib/db';
+import {
+  adSkipDestination,
+  matchesAdFragment,
+  repeatedAdFragmentCandidates,
+  type AdSkipRange,
+  type EpisodeAdSkip,
+} from '@/lib/episode-ad-skips';
 import { PlaybackRecovery, describeHlsError } from '@/lib/playback-recovery';
 import { createHlsLoader } from '@/lib/hls-loader';
 import {
@@ -30,6 +39,7 @@ interface PlayerShellProps {
   autoplayNext: boolean;
   /** 剧集标识 `${source}:${vodId}:${episodeIndex}`（片段缓存按集淘汰的分组键） */
   episodeKey?: string;
+  adSkipKey?: string;
   /** 下一集 m3u8 地址：当前集预取完成后预热下一集前 7 分钟 */
   nextUrl?: string;
   nextEpisodeKey?: string;
@@ -48,6 +58,7 @@ export function PlayerShell({
   adFilter,
   autoplayNext,
   episodeKey,
+  adSkipKey,
   nextUrl,
   nextEpisodeKey,
   getRestorePosition,
@@ -60,19 +71,30 @@ export function PlayerShell({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const artRef = useRef<any>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const automaticAdRangesRef = useRef<AdSkipRange[]>([]);
   const [error, setError] = useState('');
   const [hint, setHint] = useState('');
   // 起播前的品牌占位图（沿用旧版 nomedia 素材），实际开始播放后隐藏
   const [showPoster, setShowPoster] = useState(true);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [adStart, setAdStart] = useState<{ episodeKey: string; time: number } | null>(null);
+  const markedAds = useLiveQuery(
+    () => adSkipKey
+      ? db.episodeAdSkips.where('episodeKey').equals(adSkipKey).sortBy('start').catch(() => [])
+      : [],
+    [adSkipKey],
+    [],
+  );
+  const currentMarks = markedAds.filter((mark) => mark.episodeKey === adSkipKey);
+  const currentAdStart = adStart?.episodeKey === adSkipKey ? adStart?.time : undefined;
 
   // 始终持有最新 props/回调，避免重建播放器
   const propsRef = useRef({
-    url, title, adFilter, autoplayNext, episodeKey, nextUrl, nextEpisodeKey,
+    url, title, adFilter, autoplayNext, episodeKey, nextUrl, nextEpisodeKey, currentMarks,
     getRestorePosition, onTimeUpdate, onEnded, onPause, onRequestSwitchSource,
   });
   propsRef.current = {
-    url, title, adFilter, autoplayNext, episodeKey, nextUrl, nextEpisodeKey,
+    url, title, adFilter, autoplayNext, episodeKey, nextUrl, nextEpisodeKey, currentMarks,
     getRestorePosition, onTimeUpdate, onEnded, onPause, onRequestSwitchSource,
   };
 
@@ -98,6 +120,44 @@ export function PlayerShell({
     setHint(text);
     if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
     hintTimerRef.current = setTimeout(() => setHint(''), 2500);
+  };
+
+  const markAdBoundary = async () => {
+    const video = artRef.current?.video as HTMLVideoElement | undefined;
+    if (!adSkipKey || !video || !Number.isFinite(video.duration) || video.duration <= 0) {
+      showHint('请等视频加载后再标记');
+      return;
+    }
+    const time = video.currentTime;
+    if (currentAdStart === undefined) {
+      video.pause();
+      setAdStart({ episodeKey: adSkipKey, time });
+      return;
+    }
+    if (time <= currentAdStart + 0.05 || time >= video.duration) {
+      showHint('请把进度移到广告结束处');
+      return;
+    }
+    video.pause();
+    try {
+      await db.episodeAdSkips.put({
+        episodeKey: adSkipKey, start: currentAdStart, end: time, duration: video.duration,
+      });
+      setAdStart((draft) => draft?.episodeKey === adSkipKey && draft.time === currentAdStart ? null : draft);
+      showHint('已保存广告标记');
+    } catch {
+      showHint('广告标记保存失败');
+    }
+  };
+
+  const testAdSkip = (mark: EpisodeAdSkip) => {
+    const video = artRef.current?.video as HTMLVideoElement | undefined;
+    if (!video || !Number.isFinite(video.duration) || Math.abs(video.duration - mark.duration) > 1) {
+      showHint('请在同一版本的视频中试跳');
+      return;
+    }
+    video.currentTime = Math.max(0, mark.start - 2);
+    void video.play().catch(() => showHint('请点击播放器继续播放'));
   };
 
   // 片段缓存开启时调大 hls.js 自身缓冲，缓冲之外的空窗由预取器补齐
@@ -155,9 +215,12 @@ export function PlayerShell({
    */
   const setupHls = (video: HTMLVideoElement, mediaUrl: string, allowProxyFallback: boolean) => {
     hlsRef.current?.destroy();
+    automaticAdRangesRef.current = [];
     currentMediaUrlRef.current = mediaUrl;
     const hls = new Hls(buildHlsConfig());
     hlsRef.current = hls;
+    let adCandidates: ReturnType<typeof repeatedAdFragmentCandidates> | undefined;
+    const probedAdFragments = new Set<string>();
 
     hls.loadSource(mediaUrl);
     hls.attachMedia(video);
@@ -186,7 +249,23 @@ export function PlayerShell({
       video.play().catch(() => {});
     });
     // 播放链路恢复（FRAG_LOADED / MANIFEST_PARSED）：静默窗外清零连续失败计数
-    hls.on(Hls.Events.FRAG_LOADED, () => recoveryRef.current?.markHealthy());
+    hls.on(Hls.Events.LEVEL_LOADED, (_event, { details }) => {
+      if (propsRef.current.adFilter && !details.live && hls.levels.length === 1) {
+        adCandidates = repeatedAdFragmentCandidates(details.fragments);
+      }
+    });
+    hls.on(Hls.Events.FRAG_LOADED, (_event, { frag, payload }) => {
+      recoveryRef.current?.markHealthy();
+      const candidate = adCandidates?.get(frag.url);
+      if (!candidate || probedAdFragments.has(frag.url) ||
+          automaticAdRangesRef.current.includes(candidate.ranges[0])) return;
+      probedAdFragments.add(frag.url);
+      void matchesAdFragment(payload, candidate.sha256).then((matches) => {
+        if (matches && hlsRef.current === hls && !automaticAdRangesRef.current.includes(candidate.ranges[0])) {
+          automaticAdRangesRef.current = automaticAdRangesRef.current.concat(candidate.ranges);
+        }
+      }).catch(() => {});
+    });
     // 分片真正进入 MSE buffer 才算媒体恢复：此时视频轨可渲染，错误态可解除
     hls.on(Hls.Events.FRAG_BUFFERED, () => {
       mediaHealthyRef.current = true;
@@ -329,6 +408,18 @@ export function PlayerShell({
       setError('视频播放失败，请尝试其他视频源');
     });
     art.on('video:timeupdate', () => {
+      const video: HTMLVideoElement = art.video;
+      if (playbackStartedRef.current && !video.paused && !video.seeking) {
+        const marks = propsRef.current.currentMarks.filter((mark) => Math.abs(mark.duration - video.duration) <= 1);
+        const destination = adSkipDestination(
+          automaticAdRangesRef.current.concat(marks), video.currentTime, video.duration,
+        );
+        if (destination !== undefined) {
+          video.currentTime = destination;
+          showHint('已跳过广告');
+          return;
+        }
+      }
       const now = Date.now();
       if (now - lastSave > 5000) {
         lastSave = now;
@@ -492,37 +583,71 @@ export function PlayerShell({
   }, [adFilter]);
 
   return (
-    <div className="relative w-full h-full">
-      <div ref={containerRef} className="w-full h-full" style={{ WebkitTouchCallout: 'none' }} />
-      {showPoster && !error && (
-        <div
-          className="absolute inset-0 bg-black pointer-events-none"
-          style={{
-            backgroundImage: 'url(/player-poster.png)',
-            backgroundSize: 'contain',
-            backgroundPosition: 'center',
-            backgroundRepeat: 'no-repeat',
-          }}
-        />
+    <>
+      <div className="relative aspect-video bg-black rounded-lg overflow-hidden">
+        <div ref={containerRef} className="w-full h-full" style={{ WebkitTouchCallout: 'none' }} />
+        {showPoster && !error && (
+          <div
+            className="absolute inset-0 bg-black pointer-events-none"
+            style={{
+              backgroundImage: 'url(/player-poster.png)',
+              backgroundSize: 'contain',
+              backgroundPosition: 'center',
+              backgroundRepeat: 'no-repeat',
+            }}
+          />
+        )}
+        {error && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80">
+            <p className="text-danger text-sm">{error}</p>
+            <button className="btn-ghost text-xs" onClick={() => location.reload()}>
+              重新加载
+            </button>
+          </div>
+        )}
+        {hint && (
+          <div role="status" className="absolute top-4 left-1/2 -translate-x-1/2 bg-black/70 text-white text-sm px-3 py-1.5 rounded-full pointer-events-none animate-fade-in">
+            {hint}
+          </div>
+        )}
+        {autoplayNext && !error && (
+          <div className="absolute bottom-16 right-3 text-[10px] text-muted bg-black/50 px-2 py-0.5 rounded pointer-events-none">
+            自动连播已开启
+          </div>
+        )}
+      </div>
+      {adSkipKey && !error && (
+        <details className="mt-3 rounded-lg border border-line bg-surface px-3 py-2 text-sm">
+          <summary className="cursor-pointer select-none font-medium text-content">
+            跳过本集广告{currentMarks.length > 0 && ` · ${currentMarks.length} 段`}
+          </summary>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button type="button" className="btn-ghost btn-sm" onClick={() => { void markAdBoundary(); }}>
+              {currentAdStart === undefined ? '标记广告开始' : '标记广告结束并保存'}
+            </button>
+            {currentAdStart !== undefined && (
+              <>
+                <span className="text-xs text-muted">起点 {formatTime(currentAdStart)}</span>
+                <button type="button" className="btn-ghost btn-sm" onClick={() => setAdStart(null)}>取消</button>
+              </>
+            )}
+          </div>
+          {currentMarks.length > 0 && (
+            <ul className="mt-2 space-y-1">
+              {currentMarks.map((mark) => (
+                <li key={JSON.stringify([mark.start, mark.end])} className="flex flex-wrap items-center gap-2">
+                  <span className="tabular-nums text-muted">{formatTime(mark.start)} – {formatTime(mark.end)}</span>
+                  <button type="button" className="btn-ghost btn-sm" onClick={() => testAdSkip(mark)}>试跳</button>
+                  <button type="button" className="btn-ghost btn-sm" onClick={() => {
+                    void db.episodeAdSkips.delete([mark.episodeKey, mark.start, mark.end])
+                      .catch(() => showHint('广告标记删除失败'));
+                  }}>撤销</button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </details>
       )}
-      {error && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80">
-          <p className="text-danger text-sm">{error}</p>
-          <button className="btn-ghost text-xs" onClick={() => location.reload()}>
-            重新加载
-          </button>
-        </div>
-      )}
-      {hint && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-black/70 text-white text-sm px-3 py-1.5 rounded-full pointer-events-none animate-fade-in">
-          {hint}
-        </div>
-      )}
-      {autoplayNext && !error && (
-        <div className="absolute bottom-16 right-3 text-[10px] text-muted bg-black/50 px-2 py-0.5 rounded pointer-events-none">
-          自动连播已开启
-        </div>
-      )}
-    </div>
+    </>
   );
 }

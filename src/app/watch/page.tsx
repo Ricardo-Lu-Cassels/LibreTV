@@ -10,7 +10,7 @@ import { api } from '@/lib/client-api';
 const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) => m.PlayerShell), {
   ssr: false,
   loading: () => (
-    <div className="w-full h-full flex items-center justify-center">
+    <div className="aspect-video bg-black rounded-lg flex items-center justify-center">
       <Spinner size="lg" />
     </div>
   ),
@@ -234,33 +234,32 @@ function WatchContent() {
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
           <div>
-            <div className="aspect-video bg-black rounded-lg overflow-hidden">
-              {currentUrl ? (
-                <PlayerShell
-                  url={currentUrl}
-                  title={videoTitle}
-                  adFilter={store.adFilter}
-                  autoplayNext={store.autoplayNext}
-                  episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
-                  nextUrl={currentIndex + 1 < episodes.length ? episodes[currentIndex + 1] : undefined}
-                  nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
-                  getRestorePosition={getRestorePosition}
-                  onTimeUpdate={handleProgress}
-                  onPause={handleProgress}
-                  onEnded={handleEnded}
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center">
-                  {detailQuery.isLoading ? (
-                    <Spinner size="lg" />
-                  ) : (
-                    <p className="text-faint text-sm">
-                      {detailQuery.isError ? '视频加载失败，请尝试其他资源' : '无可用播放地址'}
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
+            {currentUrl ? (
+              <PlayerShell
+                url={currentUrl}
+                title={videoTitle}
+                adFilter={store.adFilter}
+                autoplayNext={store.autoplayNext}
+                episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
+                adSkipKey={JSON.stringify([sourceKey, source.url, vodId || currentUrl, currentIndex, store.adFilter])}
+                nextUrl={currentIndex + 1 < episodes.length ? episodes[currentIndex + 1] : undefined}
+                nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
+                getRestorePosition={getRestorePosition}
+                onTimeUpdate={handleProgress}
+                onPause={handleProgress}
+                onEnded={handleEnded}
+              />
+            ) : (
+              <div className="aspect-video bg-black rounded-lg overflow-hidden flex items-center justify-center">
+                {detailQuery.isLoading ? (
+                  <Spinner size="lg" />
+                ) : (
+                  <p className="text-faint text-sm">
+                    {detailQuery.isError ? '视频加载失败，请尝试其他资源' : '无可用播放地址'}
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* 操作栏 */}
             <div className="flex flex-wrap items-center gap-2 mt-3">
